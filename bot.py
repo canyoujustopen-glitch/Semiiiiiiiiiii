@@ -456,6 +456,7 @@ for _stale in glob.glob(f"{DATA_FILE}.*tmp") + glob.glob(f"{BACKUP_STATE_FILE}.*
 DATA: dict = _load_data_file()
 DATA.setdefault("drafts", {})
 DATA.setdefault("settings", {})
+DATA.setdefault("deleted_apps", {})           # tombstones of entries removed with /delete (so a restore can't bring them back)
 DATA["schema_version"] = SCHEMA_VERSION
 DATA["next_app_id"] = max(DATA["next_app_id"], max((int(k) for k in DATA["applications"] if str(k).isdigit()), default=0) + 1)
 BACKUP_STATE: dict = _load_json_file(BACKUP_STATE_FILE, {})
@@ -885,8 +886,16 @@ def _parse_backup(raw: bytes) -> dict:
 
 def _merge_data(payload: dict) -> None:
     """Backup records are added; when both sides have a record the one updated last wins."""
+    DATA.setdefault("deleted_apps", {})
+    theirs = payload.get("deleted_apps")
+    for k, t in (theirs.items() if isinstance(theirs, dict) else ()):
+        DATA["deleted_apps"].setdefault(k, t)
+    for k in DATA["deleted_apps"]:
+        DATA["applications"].pop(k, None)
     for key in ("users", "applications"):
         for k, rec in payload[key].items():
+            if key == "applications" and k in DATA["deleted_apps"]:
+                continue
             mine = DATA[key].get(k)
             if mine is None or (rec.get("updated_at") or "") > (mine.get("updated_at") or ""):
                 DATA[key][k] = rec
@@ -2668,6 +2677,112 @@ render();
 """
 
 
+# ── /delete: remove ACCEPTED entries (asks first; a tombstone stops a backup restore from bringing them back) ──
+DELETE_MAX_IDS = 10
+
+
+def _parse_ids(args) -> list:
+    """'#12 13,#14' (Arabic digits too) -> ['12', '13', '14'] without repeats."""
+    ids: list = []
+    for m in re.findall(r"\d+", " ".join(args).translate(_DIGITS)):
+        i = str(int(m))
+        if i not in ids:
+            ids.append(i)
+    return ids
+
+
+@admin_only
+async def cmd_delete(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    ids = _parse_ids(context.args or [])
+    if not ids:
+        await update.message.reply_text("Usage: /delete #12   or   /delete #12 #15 #20\nOnly accepted entries can be deleted.")
+        return
+    if len(ids) > DELETE_MAX_IDS:
+        await update.message.reply_text(f"Max {DELETE_MAX_IDS} entries per command.")
+        return
+    ok, skipped = [], []
+    for i in ids:
+        rec = DATA["applications"].get(i)
+        if rec is None:
+            skipped.append(f"#{i} — not found")
+        elif rec["status"] != "accepted":
+            skipped.append(f"#{i} — {_STATUS_AR.get(rec['status'], rec['status'])} (only accepted entries can be deleted)")
+        else:
+            ok.append(rec)
+    if not ok:
+        await update.message.reply_text("Nothing to delete:\n" + "\n".join(skipped))
+        return
+    lines = [f"• <b>#{r['id']}</b> — {_esc(r['name'])}\n   {_esc(_item_label(r['item']))} / {_esc(r['size'])} · "
+             f"{_esc((PACKS.get(r.get('pack')) or {}).get('name', '—'))} · {_esc(r.get('phone') or '—')}" for r in ok]
+    text = "🗑 <b>Delete these accepted entries?</b>\n" + LINE + "\n" + "\n".join(lines) + "\n" + LINE
+    if skipped:
+        text += "\nSkipped:\n" + "\n".join(_esc(s) for s in skipped) + "\n" + LINE
+    text += ("\nThey are removed from the bot, /excel and /web, and their post in the results group is deleted. "
+             "The student is not notified. This can't be undone from the bot.")
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🗑 Yes, delete", callback_data="xdel:y:" + ",".join(str(r["id"]) for r in ok)),
+                                InlineKeyboardButton("✖ Cancel", callback_data="xdel:n")]])
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+@serialized
+async def on_delete_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    admin = q.from_user
+    if not _is_admin(admin):
+        await q.answer("Not allowed", show_alert=True)
+        return
+    parts = (q.data or "").split(":")
+    if len(parts) < 2 or parts[1] != "y":
+        await q.answer("Cancelled")
+        try:
+            await q.edit_message_text("✖ Cancelled — nothing was deleted.")
+        except Exception:
+            pass
+        return
+    ids = _parse_ids([parts[2]]) if len(parts) > 2 else []
+    removed, skipped = [], []
+    for sid in ids[:DELETE_MAX_IDS]:
+        async with _lock_for(_app_locks, sid):
+            rec = DATA["applications"].get(sid)
+            if rec is None or rec["status"] != "accepted":
+                skipped.append(sid)                           # already deleted, or changed since the question was asked
+                continue
+            DATA["applications"].pop(sid)
+            DATA.setdefault("deleted_apps", {})[sid] = {"at": _now_iso(), "by": {"id": admin.id, "name": admin.full_name}, "rec": rec}
+            removed.append(rec)
+    if removed:
+        try:
+            await commit()
+        except Exception:
+            log.exception("Couldn't save the deletion")
+            for rec in removed:                               # put everything back: nothing was deleted
+                DATA["applications"][str(rec["id"])] = rec
+                DATA["deleted_apps"].pop(str(rec["id"]), None)
+            await q.answer("Couldn't save — nothing was deleted. Try again.", show_alert=True)
+            return
+    await q.answer("Done 🗑")
+    gone_posts = 0
+    for rec in removed:                                       # best effort: the group post and the admins' cards
+        targets = [(GROUP_ID, rec.get("group_msg_id"))] + [(int(a), m) for a, m in (rec.get("admin_msgs") or {}).items()]
+        for i, (chat, mid) in enumerate(targets):
+            if not mid:
+                continue
+            try:
+                await context.bot.delete_message(chat_id=chat, message_id=mid)
+                gone_posts += 1 if i == 0 else 0
+            except Exception:
+                pass
+    text = "✅ <b>Deleted:</b> " + (", ".join(f"#{r['id']} {_esc(r['name'])}" for r in removed) or "—")
+    if removed:
+        text += f"\n📤 Group posts removed: {gone_posts}/{sum(1 for r in removed if r.get('group_msg_id'))}"
+    if skipped:
+        text += "\n⚠️ Skipped (not accepted anymore / already gone): " + ", ".join("#" + s for s in skipped)
+    try:
+        await q.edit_message_text(text, parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+
+
 @admin_only
 async def cmd_close(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _set_setting("open", False)
@@ -3338,6 +3453,7 @@ ADMIN_COMMANDS = STUDENT_COMMANDS + [
     BotCommand("stats", "أرقام سريعة"), BotCommand("export", "تصدير الطلبات CSV"),
     BotCommand("excel", "ملف إكسل بالطلبات المقبولة"),
     BotCommand("web", "صفحة ويب بالطلبات المقبولة"),
+    BotCommand("delete", "حذف طلب مقبول: /delete #رقم"),
     BotCommand("open", "فتح الحجز"), BotCommand("close", "قفل الحجز"), BotCommand("limit", "حد المقاسات"),
     BotCommand("backup", "نسخة احتياطية الآن"), BotCommand("restore", "استعادة"),
     BotCommand("setwelcome", "صورة الترحيب (ريبلاي على صورة)"), BotCommand("clearwelcome", "شيل صورة الترحيب"),
@@ -3409,12 +3525,13 @@ def main() -> None:
     app = builder.build()
     private = filters.ChatType.PRIVATE
     for name, fn in (("start", start), ("status", cmd_status), ("pending", cmd_pending), ("summary", cmd_summary),
-                     ("stats", cmd_stats), ("export", cmd_export), ("excel", cmd_excel), ("web", cmd_web), ("open", cmd_open), ("close", cmd_close),
+                     ("stats", cmd_stats), ("export", cmd_export), ("excel", cmd_excel), ("web", cmd_web), ("delete", cmd_delete), ("open", cmd_open), ("close", cmd_close),
                      ("limit", cmd_limit), ("health", cmd_health), ("backup", cmd_backup), ("restore", cmd_restore),
                      ("setwelcome", cmd_setwelcome), ("clearwelcome", cmd_clearwelcome),
                      ("search", cmd_search), ("retry", cmd_retry), ("intro", cmd_intro), ("edit_request", cmd_edit_request)):
         app.add_handler(CommandHandler(name, fn, filters=private))
     app.add_handler(CallbackQueryHandler(on_admin_callback, pattern=r"^adm:"))
+    app.add_handler(CallbackQueryHandler(on_delete_callback, pattern=r"^xdel:"))
     app.add_handler(CallbackQueryHandler(on_intro_callback, pattern=r"^intro:"))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(private & (filters.PHOTO | filters.Document.IMAGE), on_image))
