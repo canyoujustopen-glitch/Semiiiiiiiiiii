@@ -117,6 +117,7 @@ WARN_DUPLICATE_PHOTO = True                          # admins are told on the ca
 WARN_MAX_PEOPLE = 10                                 # how many other people are named (what doesn't fit on the card goes in a reply under it)
 TZ = ZoneInfo("Africa/Cairo")
 SIZE_GUIDE_URL = "https://t.me/Semi_senior44/2194"
+SPECIAL_SIZE_GUIDE_URL = "https://t.me/Semi_Senior444/80"
 MIN_NAME_WORDS = 2          # "الاسم الكامل" — set to 1 to accept a single word
 DELETE_USER_ENTRIES = True  # True = the student's typed answer / screenshot is deleted once accepted, so no message is left over
 EDITABLE_STATUSES = ("pending", "accepted")   # students can correct these after submitting (a rejected one: re-send the screenshot)
@@ -179,7 +180,8 @@ Q_USERNAME = "أي هو اليوزر بتاعك على التليجرام"
 Q_PHONE = "أي هو رقم تليفون"
 Q_ITEM = "نفسك فأي؟!"
 Q_SIZE = "أي هو مقاسك؟"
-SIZE_NOTE = f'تقدر تعرف دليل المقاسات من <b><a href="{SIZE_GUIDE_URL}">اللينك ده</a></b>'
+SIZE_NOTE = (f'تقدر تعرف دليل المقاسات (العادي) من <b><a href="{SIZE_GUIDE_URL}">اللينك ده</a></b>\n\n'
+             f'ودليل المقاسات (الخاصه) من <b><a href="{SPECIAL_SIZE_GUIDE_URL}">اللينك ده</a></b>')
 Q_PHOTO = "أبعت صورة/سكرين شوت بتمام إرسال المبلغ المطلوب"
 Q_RESEND = "أبعت صورة/سكرين شوت التحويل الجديدة 📷"
 
@@ -224,7 +226,10 @@ PACKS = {
 PACK_ORDER = list(PACKS)
 
 ITEMS = ["هودي", "بيسبول"]
-SIZES = ["S", "M", "L", "XL"]
+SIZES_REGULAR = ["S", "M", "L", "XL"]
+SIZES_SPECIAL = ["2XS", "XS", "2XL", "3XL"]
+SIZES = SIZES_REGULAR + SIZES_SPECIAL            # the position in this list is what the size buttons' callbacks carry
+SIZE_HEADERS = ("المقاسات (العادي)", "المقاسات (الخاصه)")
 ITEM_EMOJI = {"هودي": "🧥", "بيسبول": "⚾"}
 SIZE_EMOJI = "📏"
 
@@ -307,6 +312,22 @@ def _back_row(step: str):
 
 def _kb_back(step: str, extra_rows=()) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([*extra_rows, _back_row(step)])
+
+
+def _blue_btn(text: str, callback_data: str) -> InlineKeyboardButton:
+    """A button in Telegram's blue 'primary' style (older clients just show a normal button)."""
+    try:
+        return InlineKeyboardButton(text, callback_data=callback_data, api_kwargs={"style": "primary"})
+    except TypeError:
+        return InlineKeyboardButton(text, callback_data=callback_data)
+
+
+def _size_rows(labels: list, cb) -> list:
+    """Size keyboard: a wide blue title, the regular sizes, a wide blue title, the special sizes.
+    `labels` lines up with SIZES; `cb(i)` gives the callback data of SIZES[i]."""
+    n = len(SIZES_REGULAR)
+    btns = [InlineKeyboardButton(lab, callback_data=cb(i)) for i, lab in enumerate(labels)]
+    return [[_blue_btn(SIZE_HEADERS[0], "noop")], btns[:n], [_blue_btn(SIZE_HEADERS[1], "noop")], btns[n:]]
 
 
 def _kb_choices(step: str, labels: list, per_row: int = 0) -> InlineKeyboardMarkup:
@@ -743,13 +764,13 @@ def _build_backup_zip() -> bytes:
     return buf.getvalue()
 
 
-async def alert_admins(bot, kind: str, text: str, every: float = 6 * 3600) -> None:
-    """DM the admins, at most once per `every` seconds per kind of alert."""
+async def alert_admins(bot, kind: str, text: str, every: float = 6 * 3600, developer_only: bool = False) -> None:
+    """DM the admins (or only the developer), at most once per `every` seconds per kind of alert."""
     now = time.monotonic()
     if now - _alert_last.get(kind, -1e9) < every:
         return
     _alert_last[kind] = now
-    for admin_id in sorted(ADMIN_IDS):
+    for admin_id in ([DEVELOPER_ID] if developer_only else sorted(ADMIN_IDS)):
         try:
             await bot.send_message(admin_id, text)
         except Exception:
@@ -781,7 +802,8 @@ async def backup_to_storage(context, force: bool = False, repair: bool = False) 
             _backup_pending = True
             _backup_fail_streak += 1
             if _backup_fail_streak >= BACKUP_ALERT_AFTER:
-                await alert_admins(context.bot, "backup_selfcheck", f"⚠️ النسخة الاحتياطية اتبنت بس فشلت في الفحص الذاتي ومترفعتش:\n{e}")
+                await alert_admins(context.bot, "backup_selfcheck", f"⚠️ النسخة الاحتياطية اتبنت بس فشلت في الفحص الذاتي ومترفعتش:\n{e}",
+                                       developer_only=True)
             return False
         digest = hashlib.sha1(raw).hexdigest()
         if not repair and digest == _last_hash:
@@ -801,7 +823,8 @@ async def backup_to_storage(context, force: bool = False, repair: bool = False) 
             if _backup_fail_streak >= BACKUP_ALERT_AFTER:
                 await alert_admins(context.bot, "backup_fail",
                                    f"⚠️ النسخ الاحتياطي فشل {_backup_fail_streak} مرات ورا بعض:\n{e}\n"
-                                   "اتأكد إن البوت أدمن في جروب التخزين.")
+                                   "اتأكد إن البوت أدمن في جروب التخزين.",
+                                   developer_only=True)
             return False
         _backup_fail_streak = 0
         _last_hash = digest
@@ -822,7 +845,8 @@ async def backup_to_storage(context, force: bool = False, repair: bool = False) 
                       "pin rights in the storage group): %s", e)
             await alert_admins(context.bot, "pin_fail",
                                "⚠️ البوت رفع النسخة الاحتياطية بس معرفش يثبّتها في جروب التخزين.\n"
-                               "خلّيه أدمن وعنده صلاحية تثبيت الرسائل، وإلا الاستعادة بعد الريستارت مش هتلاقيها.")
+                               "خلّيه أدمن وعنده صلاحية تثبيت الرسائل، وإلا الاستعادة بعد الريستارت مش هتلاقيها.",
+                               developer_only=True)
         return True
 
 
@@ -1235,7 +1259,8 @@ def _prompt(step: str, data: dict, tg_username=None):
     if step == "size":
         item = data.get("item")
         labels = [("❌ " if item and _is_full(item, s) else f"{SIZE_EMOJI} ") + s for s in SIZES]   # ❌ = sold out
-        return f"{head}\n\n{Q_SIZE}\n\n{SIZE_NOTE}", _kb_choices(step, labels)
+        return (f"{head}\n\n{Q_SIZE}\n\n{SIZE_NOTE}",
+                InlineKeyboardMarkup(_size_rows(labels, lambda i: f"pick:size:{i}") + [_back_row(step)]))
     if step == "pack":
         return f"{head}\n\n{Q_PACK}\n\n{PACKS_TEXT}", _kb_choices(step, [_pack_label(k) for k in PACK_ORDER], per_row=1)
     if step == "photo":
@@ -1377,6 +1402,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     chat_id = q.from_user.id           # private chat: same id as the user
     form = _form(context)
     data = q.data or ""
+
+    if data == "noop":                                          # the wide blue size titles: just a label
+        await q.answer()
+        return
 
     # ── screens that work with or without a form in progress ──────────────────
     if data.startswith("rs:"):                                  # "send a new screenshot" after a rejection
@@ -2207,8 +2236,8 @@ def _build_excel() -> bytes:
     sm = wb.create_sheet("ملخص")
     sm.sheet_view.rightToLeft = True
     sm.column_dimensions["A"].width = 30
-    for col in "BCDEFG":
-        sm.column_dimensions[col].width = 13
+    for i in range(2, len(SIZES) + 3):
+        sm.column_dimensions[get_column_letter(i)].width = 13
 
     def put(r, c, v, font=f_body, fill=None):
         cell = sm.cell(row=r, column=c, value=v)
@@ -3195,6 +3224,8 @@ def _edit_prompt(rec: dict, field: str):
         per_row, extra = 0, f"\n\n{SIZE_NOTE}"
     else:
         labels, per_row, extra = [_pack_label(k) for k in PACK_ORDER], 1, f"\n\n{PACKS_TEXT}"
+    if field == "size":
+        return f"{head}\n{cur}{extra}", InlineKeyboardMarkup([*_size_rows(labels, lambda i: f"ev:{i}"), back])
     btns = [InlineKeyboardButton(lab, callback_data=f"ev:{i}") for i, lab in enumerate(labels)]
     per_row = per_row or len(btns)
     rows = [btns[i:i + per_row] for i in range(0, len(btns), per_row)]
@@ -3470,7 +3501,7 @@ async def post_init(app: Application) -> None:
     result = await restore_from_storage(app.bot)
     log.info("Startup restore: %s", result)
     if result.startswith("failed"):
-        for admin_id in ADMIN_IDS:
+        for admin_id in (DEVELOPER_ID,):          # a backup/restore problem is for the developer only
             try:
                 await app.bot.send_message(
                     admin_id, f"⚠️ الاستعادة من جروب التخزين فشلت:\n{result}\nالنسخ الاحتياطي واقف لحد ما /restore تنجح.")
